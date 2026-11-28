@@ -35,6 +35,8 @@ CF_API="https://api.cloudflare.com/client/v4"
 CF_AUTH_CONFIG=""
 RUN_DIR=""
 METRICS_FILE=""
+METRICS_STARTED=$SECONDS
+METRICS_DURATION=""
 HTTPS_ALLOWED_TARGETS=()
 A_SOURCE=""
 AAAA_SOURCE=""
@@ -777,28 +779,62 @@ submit_dns_batch() {
     fi
 }
 
-# Use the destination directory so the final rename is atomic for scrapers.
-write_metrics() {
-    local rc="$1" success=0 timestamp temp
-    if (( rc == 0 )); then
-        success=1
-    fi
-    if timestamp=$(date +%s) &&
-       temp=$(mktemp -- "${METRICS_FILE}.XXXXXX"); then
-        if {
-            printf '# HELP cloudflare_ddns_success Whether the last DDNS run succeeded.\n'
-            printf '# TYPE cloudflare_ddns_success gauge\n'
-            printf 'cloudflare_ddns_success{record="%s"} %s\n' "$RECORD" "$success"
-            printf '# HELP cloudflare_ddns_last_run_timestamp_seconds Unix time when the last DDNS run finished.\n'
-            printf '# TYPE cloudflare_ddns_last_run_timestamp_seconds gauge\n'
-            printf 'cloudflare_ddns_last_run_timestamp_seconds{record="%s"} %s\n' "$RECORD" "$timestamp"
-        } >"$temp" && mv -fT -- "$temp" "$METRICS_FILE"; then
-            return 0
+# Store the previous successful values in a comment alongside the samples.
+# Keeping one snapshot allows the timestamps, addresses, and status to change atomically.
+write_metrics() (
+    local rc=$1 path=$METRICS_FILE previous='{}' line
+    local now next temporary ipv4='' ipv6='' changed4=false changed6=false current
+    if [[ -r "$path" ]]; then
+        IFS= read -r line < "$path"
+        if [[ "$line" == '# ddns_state '* ]]; then
+            previous=${line#\# ddns_state }
         fi
-        rm -f -- "$temp"
     fi
-    err "Could not write DDNS metrics to $METRICS_FILE"
-}
+    now=$(date +%s) || return
+    if [[ "$A_STATUS" == successful ]]; then
+        ipv4=$IPV4
+        current=$(jq -r '.result[0].content // ""' <<<"$A_RESPONSE") || return
+        if [[ -z "$current" ]] || ! addresses_equal -4 "$ipv4" "$current"; then changed4=true; fi
+    fi
+    if [[ "$AAAA_STATUS" == successful ]]; then
+        ipv6=$IPV6
+        current=$(jq -r '.result[0].content // ""' <<<"$AAAA_RESPONSE") || return
+        if [[ -z "$current" ]] || ! addresses_equal -6 "$ipv6" "$current"; then changed6=true; fi
+    fi
+    next=$(jq -cn --argjson previous "$previous" --argjson now "$now" --argjson rc "$rc" \
+        --arg ipv4 "$ipv4" --arg ipv6 "$ipv6" --argjson changed4 "$changed4" --argjson changed6 "$changed6" '
+        def family($name; $address; $changed):
+            if $address == "" then . else
+                .[$name].address = $address |
+                if $changed or ($previous[$name].address != null and $previous[$name].address != $address) then
+                    .[$name].last_change = $now
+                else . end
+            end;
+        $previous
+        | family("ipv4"; $ipv4; $changed4)
+        | family("ipv6"; $ipv6; $changed6)
+        | if $rc == 0 then .last_success = $now else . end') || return
+    temporary=$(mktemp "${path}.XXXXXX") || return
+    trap 'rm -f -- "$temporary"' EXIT
+    {
+        printf '# ddns_state %s\n' "$next"
+        printf '# TYPE cloudflare_ddns_success gauge\ncloudflare_ddns_success{record="%s"} %s\n' "$RECORD" "$((rc == 0))"
+        printf '# TYPE cloudflare_ddns_last_run_timestamp_seconds gauge\ncloudflare_ddns_last_run_timestamp_seconds{record="%s"} %s\n' "$RECORD" "$now"
+        printf '# TYPE cloudflare_ddns_reconciliation_duration_seconds gauge\ncloudflare_ddns_reconciliation_duration_seconds{record="%s"} %s\n' "$RECORD" "${METRICS_DURATION:-$((SECONDS - METRICS_STARTED))}"
+        jq -r --arg record "$RECORD" '
+            if .last_success then
+                "# TYPE cloudflare_ddns_last_success_timestamp_seconds gauge",
+                "cloudflare_ddns_last_success_timestamp_seconds{record=\($record | @json)} \(.last_success)"
+            else empty end,
+            "# TYPE cloudflare_ddns_public_address_info gauge",
+            (. | to_entries[] | select(.key == "ipv4" or .key == "ipv6")
+             | "cloudflare_ddns_public_address_info{record=\($record | @json),family=\(.key | @json),address=\(.value.address | @json)} 1"),
+            "# TYPE cloudflare_ddns_last_address_change_timestamp_seconds gauge",
+            (. | to_entries[] | select((.key == "ipv4" or .key == "ipv6") and .value.last_change)
+             | "cloudflare_ddns_last_address_change_timestamp_seconds{record=\($record | @json),family=\(.key | @json)} \(.value.last_change)"
+            )' <<<"$next"
+    } >"$temporary" && mv -fT -- "$temporary" "$path"
+)
 
 # Exit trap: ping failed attempted families, remove temporary credentials, and
 # send one notification for completed changes.
@@ -810,7 +846,7 @@ on_exit() {
     trap '' HUP INT TERM
     set +e
     if [[ -n "$METRICS_FILE" ]]; then
-        write_metrics "$rc"
+        write_metrics "$rc" || err "Could not write DDNS metrics to $METRICS_FILE"
     fi
     [[ -n "$RUN_DIR" ]] && rm -rf -- "$RUN_DIR"
     if (( rc != 0 )); then
@@ -1012,6 +1048,8 @@ if jq -e '((.patches | length) + (.posts | length)) > 0' <<<"$PLAN_JSON" >/dev/n
     done
     mapfile -t NOTIFY_LINES < <(jq -r '.messages[].notification' <<<"$PLAN_JSON")
 fi
+
+METRICS_DURATION=$((SECONDS - METRICS_STARTED))
 
 # Changed families become successful only after the batch succeeds. Unchanged
 # families are successful once discovery, query, validation, and planning pass.

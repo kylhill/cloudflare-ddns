@@ -902,9 +902,22 @@ assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com
 grep -Eq '^cloudflare_ddns_last_run_timestamp_seconds\{record="example.com"\} [0-9]+$' "$RUN_METRICS_FILE" ||
     fail "missing last-run timestamp"
 
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_reconciliation_duration_seconds{record="example.com"}'
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_public_address_info{record="example.com",family="ipv4"'
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_public_address_info{record="example.com",family="ipv6"'
+expect_success "address creation records observed change time" create_a -4 example.com
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_last_address_change_timestamp_seconds{record="example.com",family="ipv4"}'
+success_sample=$(grep '^cloudflare_ddns_last_success_timestamp_seconds{' "$RUN_METRICS_FILE")
+change_sample=$(grep '^cloudflare_ddns_last_address_change_timestamp_seconds{' "$RUN_METRICS_FILE")
+
 expect_failure "failed batch replaces success metrics" batch_failure -s example.com
 assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 0'
 assert_not_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 1'
+
+assert_contains "$RUN_METRICS_FILE" "$success_sample"
+assert_contains "$RUN_METRICS_FILE" "$change_sample"
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_public_address_info{record="example.com",family="ipv4",address="8.8.8.42"} 1'
+assert_not_contains "$RUN_METRICS_FILE" 'test-token'
 
 RUN_METRICS_FILE="$TEST_TMP/missing/report.prom"
 metrics_output="$TEST_TMP/metrics-error.out"

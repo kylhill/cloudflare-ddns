@@ -137,3 +137,10 @@ after two minutes, allowing at most three starts within thirty minutes. Each
 run fetches current DNS state before planning changes; the batch POST itself
 is never retried. Once the start limit expires, the regular timer can start
 the service again.
+
+
+Optional textfile snapshots also export reconciliation duration, last success,
+and the last verified public address and observed change time by family.
+Failed runs preserve the last reconciled addresses and success timestamp.
+These timestamps reset when the runtime directory is cleared. Address change
+time is emitted after the updater observes a change.
