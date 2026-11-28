@@ -25,6 +25,7 @@ Options:
 | `CLOUDFLARE_DDNS_AAAA_SOURCE` | IPv6 source: `external` or `interface:<name>` |
 | `A_HC` *(optional)*     | Monitoring ping URL for the A record run      |
 | `AAAA_HC` *(optional)*  | Monitoring ping URL for the AAAA record run   |
+| `CLOUDFLARE_DDNS_METRICS_FILE` | Optional path to a Prometheus textfile, such as `/run/infra-metrics/ddns/cloudflare-ddns.prom` |
 | `CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER` | `healthchecks` (default) or `uptime-kuma` |
 | `CLOUDFLARE_DDNS_HTTPS_ALLOWED_TARGETS` | Optional comma-separated HTTPS targets confirmed to share this machine's addresses |
 
@@ -37,6 +38,15 @@ Supply monitoring URLs using credentials named `cloudflare_a_healthcheck` and
 supported and take precedence, but credentials keep bearer URLs out of unit
 files and service environments. Monitoring URLs also stay out of curl's
 command line. Percent-encoded query parameters are preserved literally.
+
+When configured, the updater atomically replaces the metrics file after each run
+that acquires the record lock. It publishes `cloudflare_ddns_success` (1 for
+success, including no change, and 0 for failure) and
+`cloudflare_ddns_last_run_timestamp_seconds`, both labeled by record name.
+Use a separate file per record. The parent directory must already exist and
+be writable by the updater. The scraper needs access to the directory and the
+file, whose permissions follow the service umask and are at most `0600`.
+A write failure is logged and leaves the DNS exit status intact.
 
 For Uptime Kuma push URLs, set `CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER=uptime-kuma`.
 The script sets `status=up` on success and `status=down` on failure, preserving

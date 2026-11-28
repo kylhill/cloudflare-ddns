@@ -464,6 +464,7 @@ run_script() {
     CLOUDFLARE_API_TOKEN="$api_token" \
     CLOUDFLARE_ZONE_ID="$zone_id" \
     CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER="${RUN_HC_PROVIDER:-healthchecks}" \
+    CLOUDFLARE_DDNS_METRICS_FILE="${RUN_METRICS_FILE:-}" \
     A_HC="$a_hc" \
     AAAA_HC="$aaaa_hc" \
     CLOUDFLARE_DDNS_A_SOURCE="${RUN_A_SOURCE:-${ipv4_iface:+interface:$ipv4_iface}}" \
@@ -894,5 +895,21 @@ expect_success "auth config is private and removed" create_a -4 example.com
 assert_contains "$CURL_LOG" "mode=600"
 auth_path=$(awk '{for (i=1; i<=NF; i++) if ($i ~ /^config=/) {sub(/^config=/,"",$i); print $i; exit}}' "$CURL_LOG")
 [[ -n "$auth_path" && ! -e "$auth_path" ]] || fail "temporary auth config was not removed"
+
+RUN_METRICS_FILE="$TEST_TMP/ddns report.prom"
+expect_success "unchanged DNS writes success metrics" no_change example.com
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 1'
+grep -Eq '^cloudflare_ddns_last_run_timestamp_seconds\{record="example.com"\} [0-9]+$' "$RUN_METRICS_FILE" ||
+    fail "missing last-run timestamp"
+
+expect_failure "failed batch replaces success metrics" batch_failure -s example.com
+assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 0'
+assert_not_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 1'
+
+RUN_METRICS_FILE="$TEST_TMP/missing/report.prom"
+metrics_output="$TEST_TMP/metrics-error.out"
+run_script lowercase "$metrics_output" -4 example.com || fail "metrics write failure changed the DNS exit status"
+assert_contains "$metrics_output" "Could not write DDNS metrics"
+unset RUN_METRICS_FILE
 
 printf 'All tests passed.\n'

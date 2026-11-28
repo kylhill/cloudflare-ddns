@@ -34,6 +34,7 @@ USER_AGENT="cloudflare-ddns/2.5"
 CF_API="https://api.cloudflare.com/client/v4"
 CF_AUTH_CONFIG=""
 RUN_DIR=""
+METRICS_FILE=""
 HTTPS_ALLOWED_TARGETS=()
 A_SOURCE=""
 AAAA_SOURCE=""
@@ -776,6 +777,29 @@ submit_dns_batch() {
     fi
 }
 
+# Use the destination directory so the final rename is atomic for scrapers.
+write_metrics() {
+    local rc="$1" success=0 timestamp temp
+    if (( rc == 0 )); then
+        success=1
+    fi
+    if timestamp=$(date +%s) &&
+       temp=$(mktemp -- "${METRICS_FILE}.XXXXXX"); then
+        if {
+            printf '# HELP cloudflare_ddns_success Whether the last DDNS run succeeded.\n'
+            printf '# TYPE cloudflare_ddns_success gauge\n'
+            printf 'cloudflare_ddns_success{record="%s"} %s\n' "$RECORD" "$success"
+            printf '# HELP cloudflare_ddns_last_run_timestamp_seconds Unix time when the last DDNS run finished.\n'
+            printf '# TYPE cloudflare_ddns_last_run_timestamp_seconds gauge\n'
+            printf 'cloudflare_ddns_last_run_timestamp_seconds{record="%s"} %s\n' "$RECORD" "$timestamp"
+        } >"$temp" && mv -fT -- "$temp" "$METRICS_FILE"; then
+            return 0
+        fi
+        rm -f -- "$temp"
+    fi
+    err "Could not write DDNS metrics to $METRICS_FILE"
+}
+
 # Exit trap: ping failed attempted families, remove temporary credentials, and
 # send one notification for completed changes.
 # `set +e` so a "false" condition (e.g. empty NOTIFY_LINES) inside the trap
@@ -785,6 +809,9 @@ on_exit() {
     trap - EXIT
     trap '' HUP INT TERM
     set +e
+    if [[ -n "$METRICS_FILE" ]]; then
+        write_metrics "$rc"
+    fi
     [[ -n "$RUN_DIR" ]] && rm -rf -- "$RUN_DIR"
     if (( rc != 0 )); then
         if [[ "$A_STATUS" == attempted && -n "$A_HC" ]]; then
@@ -909,6 +936,8 @@ if ! flock -n "$LOCK_FD"; then
     err "Another instance is already running for $RECORD"
     exit 1
 fi
+METRICS_FILE=${CLOUDFLARE_DDNS_METRICS_FILE:-}
+
 # Keep every temporary response and credential in a directory owned by this
 # invocation, including files created by command-substitution subprocesses.
 RUN_DIR=$(mktemp -d "$STATE_DIR/run.XXXXXX")
