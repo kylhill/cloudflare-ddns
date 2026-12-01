@@ -26,6 +26,7 @@ Options:
 | `A_HC` *(optional)*     | Monitoring ping URL for the A record run      |
 | `AAAA_HC` *(optional)*  | Monitoring ping URL for the AAAA record run   |
 | `CLOUDFLARE_DDNS_METRICS_FILE` | Optional path to a Prometheus textfile, such as `/run/infra-metrics/ddns/cloudflare-ddns.prom` |
+| `CLOUDFLARE_DDNS_METRICS_MODE` | Mode for new metrics snapshots. Defaults to `0600`. Use `0640` for a shared group or `0644` for local readers. |
 | `CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER` | `healthchecks` (default) or `uptime-kuma` |
 | `CLOUDFLARE_DDNS_HTTPS_ALLOWED_TARGETS` | Optional comma-separated HTTPS targets confirmed to share this machine's addresses |
 
@@ -45,8 +46,8 @@ success, including no change, and 0 for failure) and
 `cloudflare_ddns_last_run_timestamp_seconds`, both labeled by record name.
 Use a separate file per record. The parent directory must already exist and
 be writable by the updater. The scraper needs access to the directory and the
-file, whose permissions follow the service umask and are at most `0600`.
-A write failure is logged and leaves the DNS exit status intact.
+file. The writer sets the configured mode before replacing the file. A write
+failure is logged and leaves the DNS exit status intact.
 
 For Uptime Kuma push URLs, set `CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER=uptime-kuma`.
 The script sets `status=up` on success and `status=down` on failure, preserving
@@ -58,7 +59,9 @@ The zone ID must be its 32-character hexadecimal Cloudflare identifier. API
 tokens and credential files must contain a single token value without embedded
 newlines or curl-config quoting characters.
 
-Both address-source variables default to `external`. Interface mode selects a
+Both address-source variables default to `external`. IP discovery and
+verification connect directly to the lookup providers, bypassing curl's
+proxy environment variables. Interface mode selects a
 public address from the selected interface and verifies it with a source-bound
 external request before changing DNS. For example:
 
@@ -106,7 +109,7 @@ directory when the service stops.
 - Bash 4 or newer
 - curl 7.76 or newer, `jq`, and `flock`
 - Standard system utilities: `awk`, `tr`, `mktemp`, `rm`, `head`,
-  `hostname`, and `date`
+  `hostname`, and `date`. Metrics snapshots also use `chmod` and `mv`.
 - `ip` when either address source specifies an interface
 - `sendmail` (optional; used to email a per-run change summary to `root`)
 
@@ -143,6 +146,31 @@ run fetches current DNS state before planning changes; the batch POST itself
 is never retried. Once the start limit expires, the regular timer can start
 the service again.
 
+### Expose metrics to a local scraper
+
+Create a dedicated system user named `cloudflare-ddns-metrics` and install the following
+drop-in for `cloudflare-ddns.service`. Point the scraper at
+`/run/infra-metrics/ddns`. This example makes metrics readable by local users.
+For group-only access, set `Group=` to a dedicated metrics group, add the scraper
+to that group, and use directory mode `0750` and file mode `0640`.
+
+```ini
+[Service]
+DynamicUser=no
+User=cloudflare-ddns-metrics
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+RuntimeDirectory=infra-metrics/ddns
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Environment="CLOUDFLARE_DDNS_METRICS_FILE=/run/infra-metrics/ddns/cloudflare-ddns.prom"
+Environment="CLOUDFLARE_DDNS_METRICS_MODE=0644"
+```
+
+systemd creates and owns the writable directory on behalf of the service
+under `ProtectSystem=strict`. The snapshot lives alongside the updater's
+runtime directory and survives between runs until reboot. Per-run credentials
+and responses live in a private directory created by the script.
 
 Optional textfile snapshots also export reconciliation duration, last success,
 and the last verified public address and observed change time by family.

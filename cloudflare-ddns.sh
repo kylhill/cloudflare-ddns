@@ -61,6 +61,7 @@ CURL_POST=("${CURL_BASE[@]}")
 # IP detection: tight timeout, single retry; we already iterate fallbacks
 CURL_IP=(
     curl -q -sS --fail-with-body -A "$USER_AGENT"
+    --noproxy '*'
     --connect-timeout 3 --max-time 5
     --retry 1 --retry-delay 1
 )
@@ -397,6 +398,11 @@ select_interface_ipv6() {
 # Verify a Cloudflare API JSON response has success:true; on failure, print errors.
 check_success() {
     local body="$1" context="$2"
+    if ! jq -es 'length == 1 and (.[0] | type == "object")' <<<"$body" >/dev/null 2>&1; then
+        err "Cloudflare API returned an invalid JSON response during $context"
+        printf '%s\n' "$body" | head -n 20 >&2
+        return 1
+    fi
     if ! jq -e '.success == true' <<<"$body" >/dev/null 2>&1; then
         err "Cloudflare API error during $context:"
         if ! jq -e '.errors // empty' <<<"$body" >/dev/null 2>&1; then
@@ -638,8 +644,10 @@ transform_https_hints() {
                 fi
                 if [[ "$key" == ipv4hint ]]; then
                     ((ipv4_count+=1)); old4="$token_value"
+                    [[ "$DO_IPV4" == false ]] && out+="${out:+ }$item"
                 else
                     ((ipv6_count+=1)); old6="$token_value"
+                    [[ "$DO_IPV6" == false ]] && out+="${out:+ }$item"
                 fi
                 ;;
             *) out+="${out:+ }$item" ;;
@@ -651,8 +659,8 @@ transform_https_hints() {
     fi
     [[ "$DO_IPV4" = false ]] && ipv4="$old4"
     [[ "$DO_IPV6" = false ]] && ipv6="$old6"
-    [[ -n "$ipv4" ]] && out+="${out:+ }ipv4hint=\"$ipv4\""
-    [[ -n "$ipv6" ]] && out+="${out:+ }ipv6hint=\"$ipv6\""
+    [[ "$DO_IPV4" == true && -n "$ipv4" ]] && out+="${out:+ }ipv4hint=\"$ipv4\""
+    [[ "$DO_IPV6" == true && -n "$ipv6" ]] && out+="${out:+ }ipv6hint=\"$ipv6\""
     printf '%s\n%s\n%s\n%s\n%s\n' "$old4" "$old6" "$ipv4" "$ipv6" "$out"
 }
 
@@ -682,8 +690,12 @@ plan_https_record() {
     fi
     transformed=$(transform_https_hints "$value" "$ipv4" "$ipv6") || return 1
     { read -r old4; read -r old6; read -r ipv4; read -r ipv6; read -r new_value; } <<<"$transformed"
-    address_value_changed -4 "$old4" "$ipv4" && ipv4_changed=true
-    address_value_changed -6 "$old6" "$ipv6" && ipv6_changed=true
+    if [[ "$DO_IPV4" == true ]] && address_value_changed -4 "$old4" "$ipv4"; then
+        ipv4_changed=true
+    fi
+    if [[ "$DO_IPV6" == true ]] && address_value_changed -6 "$old6" "$ipv6"; then
+        ipv6_changed=true
+    fi
 
     if [[ -z "$id" ]]; then
         # HTTPS records must not include proxied; Cloudflare rejects that field.
@@ -752,10 +764,7 @@ ping_hc() {
 }
 
 submit_dns_batch() {
-    local batch body expected_patches expected_posts error_count actual_patches actual_posts
-    { read -r expected_patches; read -r expected_posts; } < <(
-        jq -r '[(.patches | length), (.posts | length)] | .[]' <<<"$PLAN_JSON"
-    )
+    local batch body
     batch=$(jq -c '{patches, posts} | with_entries(select(.value | length > 0))' <<<"$PLAN_JSON")
     if ! body=$(cf_api_batch "$batch"); then
         err "Cloudflare DNS batch request failed; its outcome may be ambiguous. Check Cloudflare state before retrying."
@@ -763,30 +772,33 @@ submit_dns_batch() {
         return 1
     fi
     check_success "$body" "DNS batch update" || return 1
-    if ! jq -e --argjson expected_patches "$expected_patches" --argjson expected_posts "$expected_posts" '
+    if ! jq -e '
+        def valid_records:
+            . == null or (type == "array" and all(.[];
+                type == "object" and (.id | type == "string" and length > 0)));
         (.errors | type == "array") and
         (.result | type == "object") and
-        ($expected_patches == 0 or (.result.patches | type == "array")) and
-        ($expected_posts == 0 or (.result.posts | type == "array")) and
-        all(.result.patches[]?;
-            type == "object" and (.id | type == "string" and length > 0)) and
-        all(.result.posts[]?;
-            type == "object" and (.id | type == "string" and length > 0))
+        (.result.patches | valid_records) and
+        (.result.posts | valid_records) and
+        all(.result.posts[]?; (.name | type == "string") and (.type | type == "string"))
     ' <<<"$body" >/dev/null; then
         err "Cloudflare API returned an invalid DNS batch response"
         return 1
     fi
-    { read -r error_count; read -r actual_patches; read -r actual_posts; } < <(
-        jq -r '[(.errors // [] | length), (.result.patches // [] | length),
-                (.result.posts // [] | length)] | .[]' <<<"$body"
-    )
-    if (( error_count > 0 )); then
+    if jq -e '.errors | length > 0' <<<"$body" >/dev/null; then
         err "Cloudflare DNS batch response contained operation errors:"
         jq -r '.errors[]? | "  [\(.code)] \(.message)"' <<<"$body" >&2
         return 1
     fi
-    if (( actual_patches != expected_patches || actual_posts != expected_posts )); then
-        err "Cloudflare DNS batch response did not account for every planned operation"
+    if ! jq -e --argjson plan "$PLAN_JSON" '
+        def record_key: [(.name | ascii_downcase | sub("\\.$"; "")), .type];
+        .result as $result |
+        ([$result.patches[]?.id, $result.posts[]?.id] | length == (unique | length)) and
+        ([$result.patches[]?.id] | sort) == ([$plan.patches[].id] | sort) and
+        ([$result.posts[]? | record_key] | sort) == ([$plan.posts[] | record_key] | sort) and
+        (($result.deletes // []) == [] and ($result.puts // []) == [])
+    ' <<<"$body" >/dev/null; then
+        err "Cloudflare DNS batch response did not account for every planned operation or returned unexpected results"
         return 1
     fi
 }
@@ -795,7 +807,12 @@ submit_dns_batch() {
 # Keeping one snapshot allows the timestamps, addresses, and status to change atomically.
 write_metrics() (
     local rc=$1 path=$METRICS_FILE previous='{}' line
+    local mode=${CLOUDFLARE_DDNS_METRICS_MODE:-0600}
     local now next temporary ipv4='' ipv6='' changed4=false changed6=false current
+    case "$mode" in
+        0600|0640|0644) ;;
+        *) err "Invalid CLOUDFLARE_DDNS_METRICS_MODE (expected 0600, 0640, or 0644)"; return 1 ;;
+    esac
     if [[ -r "$path" ]]; then
         IFS= read -r line < "$path"
         if [[ "$line" == '# ddns_state '* ]]; then
@@ -845,7 +862,7 @@ write_metrics() (
             (. | to_entries[] | select((.key == "ipv4" or .key == "ipv6") and .value.last_change)
              | "cloudflare_ddns_last_address_change_timestamp_seconds{record=\($record | @json),family=\(.key | @json)} \(.value.last_change)"
             )' <<<"$next"
-    } >"$temporary" && mv -fT -- "$temporary" "$path"
+    } >"$temporary" && chmod "$mode" -- "$temporary" && mv -fT -- "$temporary" "$path"
 )
 
 # Exit trap: ping failed attempted families, remove temporary credentials, and
@@ -978,7 +995,10 @@ fi
 
 validate_credentials
 
-if ! [[ "$TTL" =~ ^[0-9]+$ ]] || ! { [[ "$TTL" == "1" ]] || (( TTL >= 60 && TTL <= 86400 )); }; then
+# Strip leading zeros without arithmetic, then limit the number of digits
+# before Bash interprets the value as a decimal integer.
+TTL=${TTL#"${TTL%%[!0]*}"}
+if ! [[ "$TTL" =~ ^[0-9]{1,5}$ ]] || ! { [[ "$TTL" == "1" ]] || (( TTL >= 60 && TTL <= 86400 )); }; then
     err "TTL must be 1 (auto) or an integer between 60 and 86400"
     exit 1
 fi

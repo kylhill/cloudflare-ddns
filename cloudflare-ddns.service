@@ -15,6 +15,7 @@ UMask=0077
 
 RuntimeDirectory=cloudflare-ddns
 RuntimeDirectoryMode=0700
+# See the README for a drop-in that publishes metrics to a local scraper.
 
 LoadCredential=cloudflare_api_token:/etc/cloudflare-ddns/api-token
 LoadCredential=cloudflare_zone_id:/etc/cloudflare-ddns/zone-id

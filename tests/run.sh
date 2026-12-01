@@ -288,9 +288,11 @@ if [[ "$method" == GET && "$url" == */dns_records ]]; then
                 records_response 0 '[]'
             fi
             ;;
-        https_ttl_only)
+        https_ttl_only|https_inactive_hint_list)
             if [[ "$type" == A ]]; then
                 records_response 1 "[$(json_record A1 8.8.8.42 false 3600)]"
+            elif [[ "$TEST_SCENARIO" == https_inactive_hint_list ]]; then
+                records_response 1 "[$(json_https_record H1 'alpn="h3,h2" ipv4hint=8.8.8.42 ipv6hint=2606:4700:4700::1,2606:4700:4700::2' 3600)]"
             else
                 records_response 1 "[$(json_https_record H1 'alpn="h3,h2" ipv4hint=8.8.8.42 ipv6hint=2606:4700:4700::1' 120)]"
             fi
@@ -302,7 +304,7 @@ if [[ "$method" == GET && "$url" == */dns_records ]]; then
                 records_response 1 "[$(json_https_record H1 'alpn="h3,h2" key654="a\\b" ipv4hint=8.8.8.1' 3600)]"
             fi
             ;;
-        batch_all|batch_failure|batch_timeout|batch_count_mismatch|batch_success_errors|batch_missing_errors)
+        batch_all|batch_failure|batch_timeout|batch_count_mismatch|batch_success_errors|batch_missing_errors|batch_wrong_patch|batch_multiple_envelopes)
             if [[ "$type" == A ]]; then
                 records_response 1 "[$(json_record A1 8.8.8.1 false 3600)]"
             elif [[ "$type" == AAAA ]]; then
@@ -329,8 +331,8 @@ if [[ "$method" == GET && "$url" == */dns_records ]]; then
                 records_response 1 "[$(json_https_record H1 'alpn="h3,h2" ipv4hint=8.8.8.42 ipv6hint=2606:4700:4700::42' 3600)]"
             fi
             ;;
-        mixed_create_update)
-            if [[ "$type" == A ]]; then
+        mixed_create_update|batch_wrong_create|batch_duplicate_ids)
+            if [[ "$type" == A || "$type" == HTTPS ]]; then
                 records_response 0 '[]'
             else
                 records_response 1 "[$(json_record AAAA1 2606:4700:4700::1 false 3600)]"
@@ -373,8 +375,21 @@ if [[ "$method" == POST && "$url" == */dns_records/batch ]]; then
             '{success:true,result:{patches:[$request.patches[]? | {id:.id}],posts:[$request.posts[]? | {id:"created"}]}}'
         exit 0
     fi
-    jq -nc --argjson request "$data" \
-        '{success:true,errors:[],result:{patches:[$request.patches[]? | {id:.id}],posts:[$request.posts[]? | {id:"created"}]}}'
+    response=$(jq -nc --argjson request "$data" '
+        {success:true,errors:[],result:{
+            patches:([$request.patches[]? | {id}] | reverse),
+            posts:([$request.posts[]? | {id:("created-" + .type), type, name:(.name | ascii_upcase | . + ".")}] | reverse)
+        }}')
+    case "$TEST_SCENARIO" in
+        batch_wrong_patch) jq '.result.patches[0].id = "unexpected"' <<<"$response" ;;
+        batch_wrong_create) jq '.result.posts[0].type = "AAAA"' <<<"$response" ;;
+        batch_duplicate_ids) jq '.result.posts[0].id = .result.patches[0].id' <<<"$response" ;;
+        batch_multiple_envelopes)
+            jq '.success = false' <<<"$response"
+            printf '%s\n' "$response"
+            ;;
+        *) printf '%s\n' "$response" ;;
+    esac
     exit 0
 fi
 
@@ -555,9 +570,9 @@ printf 'ok - systemd credentials are supported\n'
 expect_failure "lock contention creates no auth file" lock_held -4 example.com
 assert_contains "$TEST_TMP/lock contention creates no auth file.out" "Another instance is already running"
 [[ ! -s "$CURL_LOG" ]] || fail "lock contention reached curl"
-if compgen -G "$TEST_TMP/runtime-lock_held/cloudflare-auth.*" >/dev/null; then
-    fail "lock contention created a temporary auth file"
-fi
+for run_dir in "$TEST_TMP/runtime-lock_held"/run.*; do
+    [[ ! -e "$run_dir" ]] || fail "lock contention created a temporary run directory"
+done
 
 expect_failure "GET failure prints response body" get_failure -4 example.com
 assert_contains "$TEST_TMP/GET failure prints response body.out" "Cloudflare API request failed while listing A records:"
@@ -568,7 +583,7 @@ assert_contains "$TEST_TMP/HTTP 200 API failure is rejected.out" "HTTP 200 failu
 assert_not_contains "$CURL_LOG" "/dns_records/batch"
 
 expect_failure "malformed API JSON is rejected" malformed_api -4 example.com
-assert_contains "$TEST_TMP/malformed API JSON is rejected.out" "Cloudflare API error"
+assert_contains "$TEST_TMP/malformed API JSON is rejected.out" "invalid JSON response"
 
 expect_failure "missing list result is rejected" missing_result -4 example.com
 assert_contains "$TEST_TMP/missing list result is rejected.out" "invalid list A records response"
@@ -601,6 +616,12 @@ patch_line=$(grep '/dns_records/batch' "$CURL_LOG")
 [[ "$patch_line" == *'"ttl":60'* ]] || fail "PATCH payload did not set ttl 60"
 [[ "$patch_line" == *'"proxied":false'* ]] || fail "PATCH payload did not disable proxying"
 assert_not_contains "$CURL_LOG" '"content":"8.8.8.42"'
+expect_success "zero-prefixed TTL is sent in decimal" ttl60 -4 -t 060 example.com
+assert_contains "$CURL_LOG" '"ttl":60'
+expect_success "zero-prefixed TTL matches existing TTL" lowercase -4 -t 03600 example.com
+assert_not_contains "$CURL_LOG" '/dns_records/batch'
+expect_failure "oversized TTL is rejected before requests" lowercase -4 -t 18446744073709551676 example.com
+[[ ! -s "$CURL_LOG" ]] || fail "oversized TTL reached curl"
 
 expect_success "proxied-only drift patches only proxy state" proxied_only -4 example.com
 patch_line=$(grep '/dns_records/batch' "$CURL_LOG")
@@ -608,6 +629,12 @@ patch_line=$(grep '/dns_records/batch' "$CURL_LOG")
 
 expect_success "invalid provider output falls back" invalid_provider_fallback -4 example.com
 assert_contains "$TEST_TMP/invalid provider output falls back.out" "Current IPv4 is 8.8.8.43"
+for ip_provider in 'cdn-cgi/trace' 'icanhazip.com'; do
+    provider_request=$(grep "url=https://[^ ]*$ip_provider " "$CURL_LOG")
+    [[ "$provider_request" == *'--noproxy *'* ]] || fail "IP provider can use a proxy"
+done
+api_request=$(grep 'url=https://api.cloudflare.com/client/v4/.*dns_records ' "$CURL_LOG")
+[[ "$api_request" != *'--noproxy'* ]] || fail "Cloudflare API requests should honor the proxy environment"
 
 expect_success "invalid IPv6 provider output falls back" invalid_provider_fallback -6 example.com
 assert_contains "$TEST_TMP/invalid IPv6 provider output falls back.out" "Current IPv6 is 2606:4700:4700::43"
@@ -710,14 +737,14 @@ https_patch=$(grep '/dns_records/batch' "$CURL_LOG" | tail -n 1)
 [[ "$https_patch" == *'port=\"8443\"'* ]] || fail "HTTPS payload did not preserve port"
 [[ "$https_patch" == *'ech=\"abc\"'* ]] || fail "HTTPS payload did not preserve ech"
 [[ "$https_patch" == *'ipv4hint=\"8.8.8.42\"'* ]] || fail "HTTPS payload did not refresh ipv4hint"
-[[ "$https_patch" == *'ipv6hint=\"2606:4700:4700::1\"'* ]] || fail "HTTPS payload did not preserve ipv6hint"
+[[ "$https_patch" == *'ipv6hint=2606:4700:4700::1'* ]] || fail "HTTPS payload did not preserve ipv6hint"
 [[ "$https_patch" == *'"priority":2'* ]] || fail "HTTPS payload did not preserve priority"
 [[ "$https_patch" == *'"target":"svc.example.com"'* ]] || fail "HTTPS payload did not preserve target"
 
 RUN_HTTPS_ALLOWED_TARGETS=svc6.example.com
 expect_success "IPv6-only HTTPS update preserves IPv4 hint" https_preserve_v6 -6 -s example.com
 https_patch=$(grep '/dns_records/batch' "$CURL_LOG" | tail -n 1)
-[[ "$https_patch" == *'ipv4hint=\"8.8.8.9\"'* ]] || fail "HTTPS payload did not preserve ipv4hint"
+[[ "$https_patch" == *'ipv4hint=8.8.8.9'* ]] || fail "HTTPS payload did not preserve ipv4hint"
 [[ "$https_patch" == *'ipv6hint=\"2606:4700:4700::42\"'* ]] || fail "HTTPS payload did not refresh ipv6hint"
 
 unset RUN_HTTPS_ALLOWED_TARGETS
@@ -754,6 +781,10 @@ https_patch=$(grep '/dns_records/batch' "$CURL_LOG")
 expect_failure "HTTPS escapes fail closed" https_escape -4 -s example.com
 assert_contains "$TEST_TMP/HTTPS escapes fail closed.out" "escape sequences"
 assert_not_contains "$CURL_LOG" "/dns_records/batch"
+
+expect_success "unchanged HTTPS with an inactive hint list skips the batch" https_inactive_hint_list -4 -s example.com
+assert_not_contains "$CURL_LOG" '/dns_records/batch'
+[[ ! -s "$SENDMAIL_LOG" ]] || fail "unchanged HTTPS sent a change notification"
 
 expect_success "A AAAA and HTTPS changes use one batch" batch_all -s example.com
 [[ $(grep -c '/dns_records/batch' "$CURL_LOG") -eq 1 ]] || fail "expected one batch request"
@@ -798,6 +829,18 @@ assert_contains "$TEST_TMP/batch success with errors is rejected.out" "operation
 
 expect_failure "batch response without errors array is rejected" batch_missing_errors -s example.com
 assert_contains "$TEST_TMP/batch response without errors array is rejected.out" "invalid DNS batch response"
+
+for inconsistent_batch in batch_wrong_patch batch_wrong_create batch_duplicate_ids batch_multiple_envelopes; do
+    expect_failure "$inconsistent_batch is rejected" "$inconsistent_batch" -s example.com
+    [[ $(grep -c '/dns_records/batch' "$CURL_LOG") -eq 1 ]] || fail "expected one batch request"
+    if [[ "$inconsistent_batch" == batch_multiple_envelopes ]]; then
+        assert_contains "$TEST_TMP/$inconsistent_batch is rejected.out" 'invalid JSON response'
+    else
+        assert_contains "$TEST_TMP/$inconsistent_batch is rejected.out" 'did not account for every planned operation'
+    fi
+    assert_not_contains "$TEST_TMP/$inconsistent_batch is rejected.out" 'Updated'
+    [[ ! -s "$SENDMAIL_LOG" ]] || fail "inconsistent batch sent a change notification"
+done
 
 expect_success "healthcheck delivery failure is nonfatal and redacted" no_change_hc_fail -s example.com
 assert_contains "$TEST_TMP/healthcheck delivery failure is nonfatal and redacted.out" "A healthcheck ping failed"
@@ -886,9 +929,9 @@ for RUN_SIGNAL in TERM INT HUP; do
     [[ $(grep -c 'url=http://hc.example/a-secret/fail ' "$CURL_LOG") == 1 ]] || fail "$RUN_SIGNAL did not report failure exactly once"
     assert_not_contains "$CURL_LOG" '/dns_records/batch'
     [[ ! -s "$SENDMAIL_LOG" ]] || fail "$RUN_SIGNAL sent a change notification"
-    if compgen -G "$TEST_TMP/runtime-signal_exit/run.*" >/dev/null; then
-        fail "$RUN_SIGNAL left temporary credentials or responses behind"
-    fi
+    for run_dir in "$TEST_TMP/runtime-signal_exit"/run.*; do
+        [[ ! -e "$run_dir" ]] || fail "$RUN_SIGNAL left temporary credentials or responses behind"
+    done
     printf 'ok - SIG%s reports failure and cleans temporary files\n' "$RUN_SIGNAL"
 done
 unset RUN_A_HC RUN_SIGNAL
@@ -925,6 +968,7 @@ auth_path=$(awk '{for (i=1; i<=NF; i++) if ($i ~ /^config=/) {sub(/^config=/,"",
 
 RUN_METRICS_FILE="$TEST_TMP/ddns report.prom"
 expect_success "unchanged DNS writes success metrics" no_change example.com
+[[ $(stat -c '%a' "$RUN_METRICS_FILE") == 600 ]] || fail "default metrics file was not private"
 assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 1'
 grep -Eq '^cloudflare_ddns_last_run_timestamp_seconds\{record="example.com"\} [0-9]+$' "$RUN_METRICS_FILE" ||
     fail "missing last-run timestamp"
@@ -937,7 +981,8 @@ assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_last_address_change_timesta
 success_sample=$(grep '^cloudflare_ddns_last_success_timestamp_seconds{' "$RUN_METRICS_FILE")
 change_sample=$(grep '^cloudflare_ddns_last_address_change_timestamp_seconds{' "$RUN_METRICS_FILE")
 
-expect_failure "failed batch replaces success metrics" batch_failure -s example.com
+CLOUDFLARE_DDNS_METRICS_MODE=0640 expect_failure "failed batch replaces success metrics" batch_failure -s example.com
+[[ $(stat -c '%a' "$RUN_METRICS_FILE") == 640 ]] || fail "metrics mode was not applied to the replacement"
 assert_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 0'
 assert_not_contains "$RUN_METRICS_FILE" 'cloudflare_ddns_success{record="example.com"} 1'
 
