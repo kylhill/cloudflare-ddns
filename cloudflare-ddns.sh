@@ -356,9 +356,15 @@ select_interface_ipv4() {
 }
 
 select_interface_ipv6() {
-    local iface="$1" token="$2" published="${3:-}" excluded="${4:-}" json addr lifetime normal
+    local iface="$1" token="$2" published="${3:-}" excluded="${4:-}" json addr lifetime normal prefix=""
     local -a addresses=() lifetimes=()
-    json=$(ip -j -6 addr show dev "$iface") || { err "Failed to read IPv6 addresses from interface $iface"; return 1; }
+    local -a ip_args=(-j -6 addr show)
+    if [[ "$iface" == *\* ]]; then
+        prefix="${iface%\*}"
+    else
+        ip_args+=(dev "$iface")
+    fi
+    json=$(ip "${ip_args[@]}") || { err "Failed to read IPv6 addresses for $iface"; return 1; }
     while IFS=$'\t' read -r addr lifetime; do
         public_ipv6 "$addr" || continue
         if [[ -n "$token" ]]; then
@@ -369,7 +375,9 @@ select_interface_ipv6() {
             continue
         fi
         addresses+=("$addr"); lifetimes+=("$lifetime")
-    done < <(jq -r '.[]?.addr_info[]? | select(.family == "inet6" and .scope == "global") | select(.temporary != true and .tentative != true and .dadfailed != true and .deprecated != true and .preferred_life_time != 0) | [.local, (.preferred_life_time // 0 | tostring)] | @tsv' <<<"$json")
+    done < <(jq -r --arg prefix "$prefix" '
+        .[]? | select($prefix == "" or (.ifname // "" | startswith($prefix))) |
+        .addr_info[]? | select(.family == "inet6" and .scope == "global") | select(.temporary != true and .tentative != true and .dadfailed != true and .deprecated != true and .preferred_life_time != 0) | [.local, (.preferred_life_time // 0 | tostring)] | @tsv' <<<"$json")
     ((${#addresses[@]} > 0)) || { err "No stable public global IPv6 address found on interface $iface"; return 1; }
     local i best=-1 best_lft=-1 numeric ties=0
     for i in "${!addresses[@]}"; do
@@ -924,7 +932,7 @@ if [[ "$DO_IPV4" = true && "$A_SOURCE" != external ]]; then
     fi
 fi
 if [[ "$DO_IPV6" = true && "$AAAA_SOURCE" != external ]]; then
-    if ! [[ "$AAAA_SOURCE" =~ ^inet6:([[:alnum:]_.-]+)(:(.+))?$ ]]; then
+    if ! [[ "$AAAA_SOURCE" =~ ^inet6:([[:alnum:]_.-]+\*?)(:(.+))?$ ]]; then
         err "Invalid CLOUDFLARE_DDNS_AAAA_SOURCE (expected external or inet6:<iface>[:<token>])"
         exit 1
     fi

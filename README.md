@@ -59,7 +59,7 @@ tokens and credential files must contain a single token value without embedded
 newlines or curl-config quoting characters.
 
 Both address-source variables default to `external`. Interface mode selects a
-public address from the named interface and verifies it with a source-bound
+public address from the selected interface and verifies it with a source-bound
 external request before changing DNS. For example:
 
 ```sh
@@ -67,8 +67,10 @@ CLOUDFLARE_DDNS_A_SOURCE=inet:wan
 CLOUDFLARE_DDNS_AAAA_SOURCE=inet6:lan:::30
 ```
 
-The optional IPv6 token matches the low 64 bits of the address. Use a literal
-interface name. The example IPv6 source selects an address ending in `::30`.
+The optional IPv6 token matches the low 64 bits of the address. An IPv6
+interface name may end in `*` to match a prefix. For example,
+`CLOUDFLARE_DDNS_AAAA_SOURCE=inet6:en*` selects a public IPv6 address from
+interfaces whose names start with `en`.
 
 The script fetches and validates every requested record first, plans all A,
 AAAA, and HTTPS changes, and submits them through one Cloudflare DNS batch

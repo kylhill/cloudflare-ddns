@@ -230,7 +230,7 @@ if [[ "$method" == GET && "$url" == */dns_records ]]; then
         lowercase)
             records_response 1 "[$(json_record A1 8.8.8.42 false 3600)]"
             ;;
-        ipv6_iface|ipv6_deprecated_published)
+        ipv6_iface|ipv6_deprecated_published|ipv6_interface_prefix)
             records_response 1 "[$(json_record AAAA1 2606:4700:4700::42 false 3600)]"
             ;;
         ipv6_equivalent)
@@ -390,6 +390,8 @@ if [[ "${TEST_SCENARIO:-}" == ipv4_ambiguous ]]; then
     printf '[{"addr_info":[{"family":"inet","local":"8.8.4.4","scope":"global"},{"family":"inet","local":"1.1.1.1","scope":"global"}]}]\n'
 elif [[ "$*" == *" -4 "* || "$1" == "-j" && "$2" == "-4" ]]; then
     printf '[{"addr_info":[{"family":"inet","local":"8.8.4.4","scope":"global"},{"family":"inet","local":"1.1.1.1","scope":"global","deprecated":true},{"family":"inet","local":"1.0.0.1","scope":"global","tentative":true},{"family":"inet","local":"8.8.8.8","scope":"global","dadfailed":true},{"family":"inet","local":"9.9.9.9","scope":"global","preferred_life_time":0}]}]\n'
+elif [[ "${TEST_SCENARIO:-}" == ipv6_interface_prefix ]]; then
+    printf '[{"ifname":"ens3","addr_info":[{"family":"inet6","local":"2606:4700:4700::43","scope":"global","preferred_life_time":1800}]},{"ifname":"wg0","addr_info":[{"family":"inet6","local":"2606:4700:4700::42","scope":"global","preferred_life_time":3600}]}]\n'
 elif [[ "${TEST_SCENARIO:-}" == ipv6_deprecated_published ]]; then
     printf '[{"addr_info":[{"family":"inet6","local":"2606:4700:4700::42","scope":"global","deprecated":true,"preferred_life_time":0},{"family":"inet6","local":"2606:4700:4700::43","scope":"global","preferred_life_time":1800}]}]\n'
 elif [[ "${TEST_SCENARIO:-}" == ipv6_tie ]]; then
@@ -632,6 +634,17 @@ assert_contains "$CURL_LOG" "name_exact=example.com"
 expect_success "interface IPv6 skips unstable addresses" ipv6_iface -6 example.com
 assert_contains "$TEST_TMP/interface IPv6 skips unstable addresses.out" "Current IPv6 is 2606:4700:4700::42"
 assert_contains "$IP_LOG" "-j -6 addr show dev eth0"
+
+RUN_AAAA_SOURCE='inet6:en*'
+expect_success "IPv6 interface prefix excludes unrelated interfaces" ipv6_interface_prefix -6 example.com
+assert_contains "$IP_LOG" "-j -6 addr show"
+assert_contains "$CURL_LOG" "--interface host!2606:4700:4700::43"
+assert_contains "$CURL_LOG" '"content":"2606:4700:4700::43"'
+
+RUN_AAAA_SOURCE='inet6:missing*'
+expect_failure "IPv6 interface prefix without matches fails before publication" ipv6_interface_prefix -6 example.com
+assert_not_contains "$CURL_LOG" "/dns_records/batch"
+unset RUN_AAAA_SOURCE
 
 expect_success "published deprecated IPv6 is replaced" ipv6_deprecated_published -6 example.com
 assert_contains "$TEST_TMP/published deprecated IPv6 is replaced.out" "Current IPv6 is 2606:4700:4700::43"
