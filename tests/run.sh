@@ -467,8 +467,8 @@ run_script() {
     CLOUDFLARE_DDNS_METRICS_FILE="${RUN_METRICS_FILE:-}" \
     A_HC="$a_hc" \
     AAAA_HC="$aaaa_hc" \
-    CLOUDFLARE_DDNS_A_SOURCE="${RUN_A_SOURCE:-${ipv4_iface:+interface:$ipv4_iface}}" \
-    CLOUDFLARE_DDNS_AAAA_SOURCE="${RUN_AAAA_SOURCE:-${ipv6_iface:+interface:$ipv6_iface}}" \
+    CLOUDFLARE_DDNS_A_SOURCE="${RUN_A_SOURCE:-${ipv4_iface:+inet:$ipv4_iface}}" \
+    CLOUDFLARE_DDNS_AAAA_SOURCE="${RUN_AAAA_SOURCE:-${ipv6_iface:+inet6:$ipv6_iface}}" \
     RUNTIME_DIRECTORY="$runtime_dir" \
         bash -c 'export TEST_SCRIPT_PID=$BASHPID; exec "$@"' _ "$SCRIPT" "$@" >"$output" 2>&1
 }
@@ -660,6 +660,20 @@ assert_contains "$TEST_TMP/longest-lived IPv6 candidate is selected.out" "Curren
 expect_success "published preferred IPv6 wins over longer lifetime" ipv6_published -6 example.com
 assert_contains "$TEST_TMP/published preferred IPv6 wins over longer lifetime.out" "Current IPv6 is 2606:4700:4700::42"
 assert_not_contains "$CURL_LOG" "/dns_records/batch"
+
+RUN_AAAA_SOURCE=inet6:eth0:0:0:0:0:0:0:0:43
+expect_success "IPv6 token overrides an eligible published address" ipv6_published -6 example.com
+assert_contains "$CURL_LOG" '"content":"2606:4700:4700::43"'
+
+RUN_AAAA_SOURCE=inet6:eth0:::44
+expect_failure "IPv6 token with no usable match fails before publication" ipv6_published -6 example.com
+assert_not_contains "$CURL_LOG" "/dns_records/batch"
+
+RUN_AAAA_SOURCE=inet6:eth0:2606:4700::43
+expect_failure "IPv6 token rejects a nonzero network half" ipv6_published -6 example.com
+assert_contains "$TEST_TMP/IPv6 token rejects a nonzero network half.out" "Invalid IPv6 token"
+assert_not_contains "$CURL_LOG" "/dns_records/batch"
+unset RUN_AAAA_SOURCE
 
 expect_success "IPv6 fallback excludes equivalent published form" ipv6_fallback_equivalent -6 example.com
 assert_contains "$TEST_TMP/IPv6 fallback excludes equivalent published form.out" "Current IPv6 is 2606:4700:4700::43"

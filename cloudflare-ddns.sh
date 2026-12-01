@@ -356,11 +356,15 @@ select_interface_ipv4() {
 }
 
 select_interface_ipv6() {
-    local iface="$1" published="${2:-}" excluded="${3:-}" json addr lifetime
+    local iface="$1" token="$2" published="${3:-}" excluded="${4:-}" json addr lifetime normal
     local -a addresses=() lifetimes=()
     json=$(ip -j -6 addr show dev "$iface") || { err "Failed to read IPv6 addresses from interface $iface"; return 1; }
     while IFS=$'\t' read -r addr lifetime; do
         public_ipv6 "$addr" || continue
+        if [[ -n "$token" ]]; then
+            normal=$(canonical_ipv6 "$addr") || continue
+            [[ "${normal#*:*:*:*:}" == "$token" ]] || continue
+        fi
         if [[ -n "$excluded" ]] && addresses_equal -6 "$addr" "$excluded"; then
             continue
         fi
@@ -908,14 +912,31 @@ if [[ "$DO_IPV4" = false && "$DO_IPV6" = false ]]; then
     DO_IPV6=true
 fi
 
-# Explicit source policy: external (the default) or interface:<name>.
+# Explicit source policy: external, inet:<iface>, or inet6:<iface>[:<token>].
 A_SOURCE=${CLOUDFLARE_DDNS_A_SOURCE:-external}
 AAAA_SOURCE=${CLOUDFLARE_DDNS_AAAA_SOURCE:-external}
-if [[ "$DO_IPV4" = true ]]; then
-    case "$A_SOURCE" in external|interface:?*) ;; *) err "Invalid CLOUDFLARE_DDNS_A_SOURCE: $A_SOURCE"; exit 1;; esac
+AAAA_INTERFACE=""
+AAAA_TOKEN=""
+if [[ "$DO_IPV4" = true && "$A_SOURCE" != external ]]; then
+    if ! [[ "$A_SOURCE" =~ ^inet:[[:alnum:]_.-]+$ ]]; then
+        err "Invalid CLOUDFLARE_DDNS_A_SOURCE (expected external or inet:<iface>)"
+        exit 1
+    fi
 fi
-if [[ "$DO_IPV6" = true ]]; then
-    case "$AAAA_SOURCE" in external|interface:?*) ;; *) err "Invalid CLOUDFLARE_DDNS_AAAA_SOURCE: $AAAA_SOURCE"; exit 1;; esac
+if [[ "$DO_IPV6" = true && "$AAAA_SOURCE" != external ]]; then
+    if ! [[ "$AAAA_SOURCE" =~ ^inet6:([[:alnum:]_.-]+)(:(.+))?$ ]]; then
+        err "Invalid CLOUDFLARE_DDNS_AAAA_SOURCE (expected external or inet6:<iface>[:<token>])"
+        exit 1
+    fi
+    AAAA_INTERFACE="${BASH_REMATCH[1]}"
+    token="${BASH_REMATCH[3]}"
+    if [[ -n "$token" ]]; then
+        if ! normal=$(canonical_ipv6 "$token") || [[ "$normal" != 0000:0000:0000:0000:* ]]; then
+            err "Invalid IPv6 token in CLOUDFLARE_DDNS_AAAA_SOURCE (expected a low 64-bit IPv6 identifier)"
+            exit 1
+        fi
+        AAAA_TOKEN="${normal#*:*:*:*:}"
+    fi
 fi
 
 if [[ "$DO_HTTPS" = true && -n "${CLOUDFLARE_DDNS_HTTPS_ALLOWED_TARGETS:-}" ]]; then
@@ -942,8 +963,8 @@ case "$CLOUDFLARE_DDNS_HEALTHCHECK_PROVIDER" in
 esac
 load_systemd_credentials
 require_cmd curl jq flock awk tr mktemp rm head
-if { [[ "$DO_IPV4" = true && "$A_SOURCE" == interface:* ]] ||
-     [[ "$DO_IPV6" = true && "$AAAA_SOURCE" == interface:* ]]; }; then
+if { [[ "$DO_IPV4" = true && "$A_SOURCE" == inet:* ]] ||
+     [[ "$DO_IPV6" = true && "$AAAA_SOURCE" == inet6:* ]]; }; then
     require_cmd ip
 fi
 
@@ -996,8 +1017,8 @@ fi
 
 # ---- discover and validate every requested address ----
 if [[ "$DO_IPV4" = true ]]; then
-    if [[ "$A_SOURCE" == interface:* ]]; then
-        IPV4=$(select_interface_ipv4 "${A_SOURCE#interface:}")
+    if [[ "$A_SOURCE" == inet:* ]]; then
+        IPV4=$(select_interface_ipv4 "${A_SOURCE#inet:}")
         verify_interface_ip -4 "$IPV4"
     else
         IPV4=$(query_external_ip -4)
@@ -1010,13 +1031,13 @@ if [[ "$DO_IPV4" = true ]]; then
 fi
 
 if [[ "$DO_IPV6" = true ]]; then
-    if [[ "$AAAA_SOURCE" == interface:* ]]; then
+    if [[ "$AAAA_SOURCE" == inet6:* ]]; then
         { read -r _; read -r published_ip; } < <(parse_record "$AAAA_RESPONSE")
-        IPV6=$(select_interface_ipv6 "${AAAA_SOURCE#interface:}" "$published_ip")
+        IPV6=$(select_interface_ipv6 "$AAAA_INTERFACE" "$AAAA_TOKEN" "$published_ip")
         if ! verify_interface_ip -6 "$IPV6"; then
             if [[ -n "$published_ip" ]] && addresses_equal -6 "$IPV6" "$published_ip"; then
                 err "Published IPv6 address is no longer externally usable; trying the longest-lived preferred alternative"
-                IPV6=$(select_interface_ipv6 "${AAAA_SOURCE#interface:}" "" "$published_ip")
+                IPV6=$(select_interface_ipv6 "$AAAA_INTERFACE" "$AAAA_TOKEN" "" "$published_ip")
                 verify_interface_ip -6 "$IPV6"
             else
                 exit 1

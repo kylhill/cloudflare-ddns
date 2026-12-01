@@ -21,8 +21,8 @@ Options:
 | ----------------------- | --------------------------------------------- |
 | `CLOUDFLARE_API_TOKEN`  | Scoped Cloudflare API token (Zone:DNS:Edit)   |
 | `CLOUDFLARE_ZONE_ID`    | Zone ID containing the record to update       |
-| `CLOUDFLARE_DDNS_A_SOURCE` | IPv4 source: `external` or `interface:<name>` |
-| `CLOUDFLARE_DDNS_AAAA_SOURCE` | IPv6 source: `external` or `interface:<name>` |
+| `CLOUDFLARE_DDNS_A_SOURCE` | IPv4 source: `external` or `inet:<iface>` |
+| `CLOUDFLARE_DDNS_AAAA_SOURCE` | IPv6 source: `external` or `inet6:<iface>[:<token>]` |
 | `A_HC` *(optional)*     | Monitoring ping URL for the A record run      |
 | `AAAA_HC` *(optional)*  | Monitoring ping URL for the AAAA record run   |
 | `CLOUDFLARE_DDNS_METRICS_FILE` | Optional path to a Prometheus textfile, such as `/run/infra-metrics/ddns/cloudflare-ddns.prom` |
@@ -63,9 +63,12 @@ public address from the named interface and verifies it with a source-bound
 external request before changing DNS. For example:
 
 ```sh
-CLOUDFLARE_DDNS_A_SOURCE=interface:wan
-CLOUDFLARE_DDNS_AAAA_SOURCE=interface:lan
+CLOUDFLARE_DDNS_A_SOURCE=inet:wan
+CLOUDFLARE_DDNS_AAAA_SOURCE=inet6:lan:::30
 ```
+
+The optional IPv6 token matches the low 64 bits of the address. Use a literal
+interface name. The example IPv6 source selects an address ending in `::30`.
 
 The script fetches and validates every requested record first, plans all A,
 AAAA, and HTTPS changes, and submits them through one Cloudflare DNS batch
@@ -102,7 +105,7 @@ directory when the service stops.
 - curl 7.76 or newer, `jq`, and `flock`
 - Standard system utilities: `awk`, `tr`, `mktemp`, `rm`, `head`,
   `hostname`, and `date`
-- `ip` when either address source uses `interface:<name>`
+- `ip` when either address source specifies an interface
 - `sendmail` (optional; used to email a per-run change summary to `root`)
 
 ## Validation

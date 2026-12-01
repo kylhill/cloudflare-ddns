@@ -11,7 +11,7 @@ Runtime: Bash 4+, curl 7.76+, `jq`, `flock`, and standard system utilities
 `sendmail`.
 
 `ip` is required only when `CLOUDFLARE_DDNS_A_SOURCE` or
-`CLOUDFLARE_DDNS_AAAA_SOURCE` uses `interface:<name>`.
+`CLOUDFLARE_DDNS_AAAA_SOURCE` specifies an interface with `inet:<iface>` or `inet6:<iface>[:<token>]`.
 
 No build step or package manager.
 
