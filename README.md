@@ -5,8 +5,8 @@ Reconciles one Cloudflare hostname's DNS-only A and AAAA records and optional HT
 ## Purpose
 
 The updater creates or patches only the selected records and never deletes
-records. Ambiguous matches,
-invalid addresses, and unsafe HTTPS targets stop the run before mutation.
+records. Ambiguous matches, invalid addresses, and unsafe HTTPS targets stop
+the run before mutation.
 HTTPS AliasMode is not managed; ServiceMode retains unrelated parameters and
 the other family's hint. Add targets to `CLOUDFLARE_DDNS_HTTPS_ALLOWED_TARGETS`
 only after confirming they share the updater's addresses. A lost batch response

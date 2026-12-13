@@ -15,6 +15,8 @@ cat > "$scratch/bin/curl" <<'EOF'
 set -euo pipefail
 method=GET family= url= output= config= payload= type= name= source=
 retry=false
+proxy_bypass=false
+printf '%s\n' "$@" >> "$FIXTURE/argv"
 while (($#)); do
     case $1 in
         -X) method=$2; shift ;;
@@ -23,6 +25,7 @@ while (($#)); do
         --config) config=$2; shift ;;
         --data-binary) payload=$2; shift ;;
         --retry) retry=true; shift ;;
+        --noproxy) [[ $2 == '*' ]] && proxy_bypass=true; shift ;;
         --interface) source=$2; shift ;;
         --data-urlencode)
             case $2 in
@@ -40,12 +43,34 @@ case "$url" in
         if [[ $SCENARIO == interface ]]; then
             [[ $source == 'host!8.8.4.4' ]]
             echo 'ip=8.8.4.4'
+        elif [[ $SCENARIO == ipv6 ]]; then
+            [[ $source == 'host!2606:4700:4700::beef' ]]
+            echo 'ip=2606:4700:4700::beef'
+        elif [[ $SCENARIO == no_public ]]; then
+            [[ $proxy_bypass == true && -n $https_proxy ]]
+            echo trace >> "$FIXTURE/providers"
+            echo 'ip=10.0.0.1'
         elif [[ $SCENARIO == fallback ]]; then echo 'invalid body'
         elif [[ $family == -4 ]]; then echo 'ip=8.8.8.42'
         else echo 'ip=2606:4700:4700::42'; fi
         exit ;;
-    *icanhazip.com) echo '8.8.8.43'; exit ;;
+    *icanhazip.com|*ifconfig.co)
+        if [[ $SCENARIO == no_public ]]; then
+            [[ $proxy_bypass == true && -n $https_proxy ]]
+            echo "$url" >> "$FIXTURE/providers"
+            echo '127.0.0.1'
+        else
+            [[ $url == *icanhazip.com ]]
+            echo '8.8.8.43'
+        fi
+        exit ;;
+    '')
+        [[ $SCENARIO == monitoring && $config == - ]]
+        grep -Fq 'https://monitor.invalid/synthetic-monitor-secret' > /dev/null
+        touch "$FIXTURE/ping"
+        exit 22 ;;
     https://api.cloudflare.com/client/v4/zones/0123456789abcdef0123456789abcdef/dns_records*)
+        [[ $proxy_bypass == false && $https_proxy == https://proxy.invalid ]]
         [[ $(stat -c %a "$config") == 600 ]]
         grep -q 'Authorization: Bearer fixture-token' "$config"
         printf '%s\n' "$config" > "$FIXTURE/auth"
@@ -86,12 +111,27 @@ case "$SCENARIO:$type" in
     alias:HTTPS) result="[$(jq '.data.priority = 0' <<<"$record")]" ;;
     *) result="[$record]" ;;
 esac
-jq -cn --argjson result "$result" '{success:true,errors:[],result:$result,result_info:{total_pages:1}}'
+pages=1
+[[ $SCENARIO != paginated ]] || pages=2
+jq -cn --argjson result "$result" --argjson pages "$pages" \
+    '{success:true,errors:[],result:$result,result_info:{total_pages:$pages}}'
 EOF
 cat > "$scratch/bin/ip" <<'EOF'
 #!/usr/bin/env bash
-[[ $* == '-j -4 addr show dev wan' ]] || exit 99
-echo '[{"addr_info":[{"family":"inet","local":"8.8.4.4","scope":"global"},{"family":"inet","local":"1.1.1.1","scope":"global","deprecated":true}]}]'
+case "$*" in
+    '-j -4 addr show dev wan')
+        echo '[{"addr_info":[{"family":"inet","local":"8.8.4.4","scope":"global"},{"family":"inet","local":"1.1.1.1","scope":"global","deprecated":true}]}]' ;;
+    '-j -6 addr show')
+        jq -nc --arg scenario "$SCENARIO" '[
+          {ifname:"other0", addr_info:[{local:"2606:4700:4701::beef",preferred_life_time:1000}]},
+          {ifname:"wan0", addr_info:[
+            {local:"2606:4700:4702::beef",deprecated:true,preferred_life_time:900},
+            {local:"2606:4700:4703::beef",temporary:true,preferred_life_time:800},
+            {local:"2606:4700:4700::42",preferred_life_time:700},
+            (if $scenario == "ipv6" then {local:"2606:4700:4700::beef",preferred_life_time:100} else empty end)]}
+        ] | map(.addr_info |= map(. + {family:"inet6",scope:"global"}))' ;;
+    *) exit 99 ;;
+esac
 EOF
 cat > "$scratch/bin/sendmail" <<'EOF'
 #!/usr/bin/env bash
@@ -105,9 +145,11 @@ run() {
     : > "$scratch/batch"
     : > "$scratch/requests"
     : > "$scratch/mail"
+    : > "$scratch/argv"
     env -i PATH="$scratch/bin:$PATH" HOME="$scratch" FIXTURE="$scratch" SCENARIO="$scenario" \
         CREDENTIALS_DIRECTORY="$scratch/credentials" RUNTIME_DIRECTORY="$scratch/run" \
         CLOUDFLARE_DDNS_A_SOURCE="${A_SOURCE:-external}" \
+        CLOUDFLARE_DDNS_AAAA_SOURCE="${AAAA_SOURCE:-external}" https_proxy=https://proxy.invalid \
         CLOUDFLARE_DDNS_METRICS_FILE="$scratch/metrics" \
         bash "$root/cloudflare-ddns.sh" "$@" >"$scratch/output" 2>&1 || status=$?
     if { [[ $expected == ok ]] && ((status != 0)); } ||
@@ -131,6 +173,27 @@ run ok fallback -4 example.com
 jq -e '.patches == [{"id":"a","content":"8.8.8.43"}]' "$scratch/batch" >/dev/null
 A_SOURCE=inet:wan run ok interface -4 example.com
 jq -e '.patches == [{"id":"a","content":"8.8.4.4"}]' "$scratch/batch" >/dev/null
+AAAA_SOURCE='inet6:wan*:::beef' run ok ipv6 -6 example.com
+jq -e '.patches == [{"id":"aaaa","content":"2606:4700:4700::beef"}]' "$scratch/batch" >/dev/null
+AAAA_SOURCE='inet6:wan*:::beef' run fail ipv6_missing -6 example.com
+grep -q 'No stable public global IPv6 address' "$scratch/output"
+[[ ! -s $scratch/batch ]]
+run fail no_public -4 example.com
+grep -q 'Failed to determine external IP' "$scratch/output"
+grep -qx 'GET A example.com' "$scratch/requests"
+[[ $(wc -l < "$scratch/providers") == 3 && ! -s $scratch/batch ]]
+run fail paginated -4 example.com
+grep -q 'Found more than one page' "$scratch/output"
+[[ ! -s $scratch/batch ]]
+printf '%s\n' 'https://monitor.invalid/synthetic-monitor-secret' > "$scratch/credentials/cloudflare_a_healthcheck"
+run ok monitoring -4 example.com
+[[ -f $scratch/ping && ! -s $scratch/batch ]]
+grep -q 'A healthcheck ping failed' "$scratch/output"
+if grep -q 'synthetic-monitor-secret' "$scratch/argv" "$scratch/output"; then
+    echo 'Monitoring credential leaked into arguments or diagnostics' >&2
+    exit 1
+fi
+rm -- "$scratch/credentials/cloudflare_a_healthcheck"
 run ok https -4 -s example.com
 jq -e '.patches | length == 1 and .[0].id == "https" and
     (.[0].data.value | contains("alpn=h2") and contains("2606:4700:4700::42") and contains("8.8.8.42"))' \
