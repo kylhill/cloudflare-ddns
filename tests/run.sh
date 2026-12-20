@@ -84,7 +84,7 @@ if [[ $method == POST && $url == */dns_records/batch ]]; then
     jq -e '((.deletes // []) | length) == 0' <<<"$payload" >/dev/null
     case $SCENARIO in
         timeout) exit 28 ;;
-        failed_batch) echo '{"success":false,"errors":[{"message":"fixture refused operation"}]}'; exit ;;
+        failed_batch|failed_a_batch) echo '{"success":false,"errors":[{"message":"fixture refused operation"}]}'; exit ;;
         wrong_id) echo '{"success":true,"errors":[],"result":{"patches":[{"id":"wrong"}],"posts":[]}}'; exit ;;
     esac
     jq -c '{success:true,errors:[],result:{
@@ -105,6 +105,7 @@ case $type in
 esac
 case "$SCENARIO:$type" in
     mixed:A) result='[]' ;;
+    failed_a_batch:A) result="[$(jq '.content = "8.8.8.41"' <<<"$record")]" ;;
     duplicate:A) result="[$record,$record]" ;;
     mixed:AAAA|failed_batch:AAAA|timeout:AAAA|wrong_id:AAAA)
         result="[$(jq '.content = "2606:4700:4700::9"' <<<"$record")]" ;;
@@ -210,6 +211,26 @@ for scenario in failed_batch timeout wrong_id; do
 done
 run ok mixed example.com
 grep -q 'cloudflare_ddns_success{record="example.com"} 1' "$scratch/metrics"
+
+
+# Seed prior family successes with different times to verify independent progress.
+state=$(head -n 1 "$scratch/metrics")
+printf '# ddns_state %s\n' "$(jq -c '.ipv4.last_success = 100 | .ipv6.last_success = 200' <<<"${state#\# ddns_state }")" > "$scratch/metrics"
+run fail failed_batch example.com
+grep -Eq '^cloudflare_ddns_family_last_success_timestamp_seconds\{record="example.com",family="ipv4"\} [0-9]{10,}$' "$scratch/metrics"
+grep -Fxq 'cloudflare_ddns_family_last_success_timestamp_seconds{record="example.com",family="ipv6"} 200' "$scratch/metrics"
+state=$(head -n 1 "$scratch/metrics")
+printf '# ddns_state %s\n' "$(jq -c '.ipv4.last_success = 400 | .ipv6.last_success = 500' <<<"${state#\# ddns_state }")" > "$scratch/metrics"
+run fail failed_a_batch example.com
+grep -Fxq 'cloudflare_ddns_family_last_success_timestamp_seconds{record="example.com",family="ipv4"} 400' "$scratch/metrics"
+grep -Eq '^cloudflare_ddns_family_last_success_timestamp_seconds\{record="example.com",family="ipv6"\} [0-9]{10,}$' "$scratch/metrics"
+run ok unchanged example.com
+grep -Eq '^cloudflare_ddns_family_last_success_timestamp_seconds\{record="example.com",family="ipv6"\} [0-9]{10,}$' "$scratch/metrics"
+# A single-family run does not advance the disabled family.
+state=$(head -n 1 "$scratch/metrics")
+printf '# ddns_state %s\n' "$(jq -c '.ipv6.last_success = 300' <<<"${state#\# ddns_state }")" > "$scratch/metrics"
+run ok unchanged -4 example.com
+grep -Fxq 'cloudflare_ddns_family_last_success_timestamp_seconds{record="example.com",family="ipv6"} 300' "$scratch/metrics"
 
 exec 9>"$scratch/run/example.com.lock"
 flock -n 9

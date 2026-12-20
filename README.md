@@ -27,6 +27,13 @@ mode-`0400` files named by `LoadCredential=`. Manual operator runs may use
 Enabling the timer or running the updater with a hostname can modify DNS.
 Store monitoring URLs as credentials too; do not embed them in configuration.
 
+When `CLOUDFLARE_DDNS_METRICS_FILE` is set, the updater publishes
+`cloudflare_ddns_family_last_success_timestamp_seconds{record,family}`
+for each successfully validated IPv4 or IPv6 record. An unchanged record can
+advance independently of a failed batch for another family. A changed record
+advances only after the batch response is confirmed. The aggregate success
+timestamp still represents the complete reconciliation, including HTTPS hints.
+
 ## Documentation
 
 See the [updater source](cloudflare-ddns.sh) for configuration and

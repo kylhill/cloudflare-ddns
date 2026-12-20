@@ -600,6 +600,8 @@ plan_host_record() {
         append_plan_operation patches "$data" "$output" "$message"
     else
         qprint "${C_YELLOW}No change to $type record for $RECORD, $cf_ip${C_RESET}"
+        # A verified unchanged record needs no successful batch to be correct.
+        if [[ "$type" == A ]]; then A_STATUS=verified; else AAAA_STATUS=verified; fi
         return 0
     fi
 }
@@ -820,12 +822,12 @@ write_metrics() (
         fi
     fi
     now=$(date +%s) || return
-    if [[ "$A_STATUS" == successful ]]; then
+    if [[ "$A_STATUS" == successful || "$A_STATUS" == verified ]]; then
         ipv4=$IPV4
         current=$(jq -r '.result[0].content // ""' <<<"$A_RESPONSE") || return
         if [[ -z "$current" ]] || ! addresses_equal -4 "$ipv4" "$current"; then changed4=true; fi
     fi
-    if [[ "$AAAA_STATUS" == successful ]]; then
+    if [[ "$AAAA_STATUS" == successful || "$AAAA_STATUS" == verified ]]; then
         ipv6=$IPV6
         current=$(jq -r '.result[0].content // ""' <<<"$AAAA_RESPONSE") || return
         if [[ -z "$current" ]] || ! addresses_equal -6 "$ipv6" "$current"; then changed6=true; fi
@@ -835,6 +837,7 @@ write_metrics() (
         def family($name; $address; $changed):
             if $address == "" then . else
                 .[$name].address = $address |
+                .[$name].last_success = $now |
                 if $changed or ($previous[$name].address != null and $previous[$name].address != $address) then
                     .[$name].last_change = $now
                 else . end
@@ -855,6 +858,9 @@ write_metrics() (
                 "# TYPE cloudflare_ddns_last_success_timestamp_seconds gauge",
                 "cloudflare_ddns_last_success_timestamp_seconds{record=\($record | @json)} \(.last_success)"
             else empty end,
+            "# TYPE cloudflare_ddns_family_last_success_timestamp_seconds gauge",
+            (. | to_entries[] | select((.key == "ipv4" or .key == "ipv6") and .value.last_success)
+             | "cloudflare_ddns_family_last_success_timestamp_seconds{record=\($record | @json),family=\(.key | @json)} \(.value.last_success)"),
             "# TYPE cloudflare_ddns_public_address_info gauge",
             (. | to_entries[] | select(.key == "ipv4" or .key == "ipv6")
              | "cloudflare_ddns_public_address_info{record=\($record | @json),family=\(.key | @json),address=\(.value.address | @json)} 1"),
@@ -879,10 +885,10 @@ on_exit() {
     fi
     [[ -n "$RUN_DIR" ]] && rm -rf -- "$RUN_DIR"
     if (( rc != 0 )); then
-        if [[ "$A_STATUS" == attempted && -n "$A_HC" ]]; then
+        if [[ ( "$A_STATUS" == attempted || "$A_STATUS" == verified ) && -n "$A_HC" ]]; then
             ping_hc A "$A_HC" fail
         fi
-        if [[ "$AAAA_STATUS" == attempted && -n "$AAAA_HC" ]]; then
+        if [[ ( "$AAAA_STATUS" == attempted || "$AAAA_STATUS" == verified ) && -n "$AAAA_HC" ]]; then
             ping_hc AAAA "$AAAA_HC" fail
         fi
     fi
@@ -1056,6 +1062,7 @@ if [[ "$DO_IPV4" = true ]]; then
         exit 1
     fi
     qprint "Current IPv4 is $IPV4"
+    plan_host_record A "$IPV4" "$A_RESPONSE"
 fi
 
 if [[ "$DO_IPV6" = true ]]; then
@@ -1079,11 +1086,10 @@ if [[ "$DO_IPV6" = true ]]; then
         exit 1
     fi
     qprint "Current IPv6 is $IPV6"
+    plan_host_record AAAA "$IPV6" "$AAAA_RESPONSE"
 fi
 
-# ---- calculate the complete batch without mutating Cloudflare ----
-if [[ "$DO_IPV4" = true ]]; then plan_host_record A "$IPV4" "$A_RESPONSE"; fi
-if [[ "$DO_IPV6" = true ]]; then plan_host_record AAAA "$IPV6" "$AAAA_RESPONSE"; fi
+# ---- finish planning the complete batch without mutating Cloudflare ----
 if [[ "$DO_HTTPS" = true ]]; then
     plan_https_record "$IPV4" "$IPV6" "$HTTPS_RESPONSE"
 fi
